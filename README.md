@@ -3,7 +3,11 @@
 Solaris 9 SPARC (sparcv9) disk driver for Silicon Image SiI3512 SATA cards.
 Tested on an Ultra 5 with a PNY CS900 500GB SSD on port 0.
 
-DMA reads and writes, 48-bit LBA, and a drive cache flush at shutdown.
+DMA reads and writes, 48-bit LBA, a drive cache flush at shutdown, and crash
+dumps.
+
+**Versions before 3.2 can panic at boot after a crash** (UFS logging), and
+keep panicking. Upgrade.
 Raw `dd` throughput is about 62 MB/s reading and 38 MB/s writing.
 
 ## Install
@@ -22,6 +26,23 @@ Then build and, as root, install:
 To recover: `ok boot -a`, and answer `etc/system.nosata` for the system file.
 
 Label the disk with `fmthard`. `newfs` needed `-f 4096` here.
+
+## Upgrading when root is on this disk
+
+Keep a module that works where `boot -a` can find it:
+
+    # mkdir -p /kernel.prev/drv/sparcv9
+    # cp /kernel/drv/sparcv9/sii3512 /kernel.prev/drv/sparcv9/
+    # cp /kernel/drv/sii3512.conf /kernel.prev/drv/
+
+If the new one fails: `ok boot -a`, and at "default directory for modules"
+put `/kernel.prev` in front of the list shown.
+
+## Crash dumps
+
+The swap slice works as the dump device (`dumpadm -d swap`). savecore writes
+to `/var/crash/<host>` on the next boot. A panic before `dumpadm` has run at
+boot leaves no dump.
 
 ## Booting from SATA
 
@@ -47,6 +68,6 @@ In `/etc/system`, as `set sii3512:<name>=0`. All default to 1.
 ## Limits
 
 - Up to about 539 GB per disk (Sun label geometry).
-- Disks only, no ATAPI.
-- Port 1 is untested.
+- Disks only, no ATAPI I have to get my hands on sata cdrom..
+- Port 1 is untested at this point.
 - Use at your own risk - obviously.

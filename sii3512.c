@@ -11,6 +11,7 @@
  *   - Bus-master DMA reads and writes through a 128 KB bounce buffer
  *     (see sii_use_dma); polled PIO remains as the fallback
  *   - Synchronous strategy(9E); DMA completion by interrupt
+ *   - dump(9E) for crash dumps, by polled PIO
  *   - 48-bit LBA where the drive has it; capacity up to about 539 GB
  *   - Exposes up to 2 block/raw minor nodes (2 SATA ports, no master/slave)
  *   - Uses physio(9F) for character-device read/write paths
@@ -75,6 +76,7 @@ volatile int sii_use_dma_write = 1;    /* writes */
 volatile int sii_use_intr = 1;
 uint_t sii_intr_count;                 /* completion interrupts taken   */
 uint_t sii_intr_missed;                /* finished without one          */
+uint_t sii_premapped;                  /* buffers the caller had mapped */
 
 /* ================================================================== */
 /* DMA attributes                                                       */
@@ -193,6 +195,7 @@ static int sii3512_reset(dev_info_t *, ddi_reset_cmd_t);
 static int sii3512_open(dev_t *, int, int, cred_t *);
 static int sii3512_close(dev_t, int, int, cred_t *);
 static int sii3512_strategy(struct buf *);
+static int sii3512_dump(dev_t, caddr_t, daddr_t, int);
 static int sii3512_read(dev_t, struct uio *, cred_t *);
 static int sii3512_write(dev_t, struct uio *, cred_t *);
 static int sii3512_ioctl(dev_t, int, intptr_t, int, cred_t *, int *);
@@ -208,7 +211,7 @@ static struct cb_ops sii3512_cb_ops = {
     sii3512_close,          /* close                   */
     sii3512_strategy,       /* strategy (block)        */
     nodev,                  /* print                   */
-    nodev,                  /* dump                    */
+    sii3512_dump,           /* dump                    */
     sii3512_read,           /* read (char)             */
     sii3512_write,          /* write (char)            */
     sii3512_ioctl,          /* ioctl                   */
@@ -240,7 +243,7 @@ static struct dev_ops sii3512_dev_ops = {
 
 static struct modldrv sii3512_modldrv = {
     &mod_driverops,
-    "Silicon Image SiI3512 SATA v3.1",
+    "Silicon Image SiI3512 SATA v3.2",
     &sii3512_dev_ops
 };
 
@@ -515,6 +518,19 @@ sii_sata_link(sii3512_t *sc)
 }
 
 /*
+ * Sleep, or busy-wait in a panic, where nothing can sleep.  Everything on
+ * the dump(9E) path must wait through this.
+ */
+static void
+sii_msleep(int ms)
+{
+    if (ddi_in_panic())
+        drv_usecwait(ms * 1000);
+    else
+        delay(drv_usectohz(ms * 1000));
+}
+
+/*
  * Issue COMRESET to the current port via SControl:
  *   1. Write DET=1, SPD=Gen1 (0x11) to SControl -- initiates reset
  *   2. Wait 10 ms for reset signaling
@@ -535,7 +551,7 @@ sii_comreset(sii3512_t *sc)
     sii_ba5_write(sc, sctl_off,
                   SII_SCTL_DET_COMRESET | SII_SCTL_SPD_GEN1 |
                   SII_SCTL_IPM_NONE);
-    delay(drv_usectohz(10000));             /* 10 ms */
+    sii_msleep(10);
 
     /*
      * De-assert COMRESET: DET=0, SPD=Gen1, IPM=3 -- allow link
@@ -544,7 +560,7 @@ sii_comreset(sii3512_t *sc)
      * power state, hanging DMA after idle periods).
      */
     sii_ba5_write(sc, sctl_off, SII_SCTL_SPD_GEN1 | SII_SCTL_IPM_NONE);
-    delay(drv_usectohz(2000000));           /* 2 s for link establishment */
+    sii_msleep(2000);                       /* link establishment */
 
     /* Clear the SError bits latched by the reset (write-1-to-clear). */
     sii_ba5_write(sc, (sc->current_port == 0) ?
@@ -561,7 +577,7 @@ sii_comreset(sii3512_t *sc)
  * still pending is a protocol violation that wedges the SiI3512 bridge.
  *
  * Polls finely at first (status transitions normally take < 1 ms), then
- * backs off to delay() so a slow drive (SSD garbage collection) does not
+ * backs off to sii_msleep() so a slow drive (SSD garbage collection) does not
  * spin the CPU for seconds with the driver mutex held.
  * Returns B_TRUE on success, B_FALSE on timeout.
  */
@@ -585,7 +601,7 @@ sii_wait_ready(sii3512_t *sc, int timeout_ms)
             drv_usecwait(1000);
             waited_us += 1000;
         } else {
-            delay(drv_usectohz(10000));     /* yield, ~10 ms      */
+            sii_msleep(10);                 /* yield              */
             waited_us += 10000;
         }
     }
@@ -619,7 +635,7 @@ sii_wait_drq(sii3512_t *sc, int timeout_ms)
             drv_usecwait(1000);
             waited_us += 1000;
         } else {
-            delay(drv_usectohz(10000));     /* yield, ~10 ms      */
+            sii_msleep(10);                 /* yield              */
             waited_us += 10000;
         }
     }
@@ -947,15 +963,10 @@ sii_snapshot(sii3512_t *sc)
  * Returns B_TRUE if the drive came back ready.
  */
 static boolean_t
-sii_recover(sii3512_t *sc)
+sii_reset_port(sii3512_t *sc)
 {
     int      port = sc->current_port;
     uint32_t syscfg, rst;
-
-    cmn_err(CE_WARN,
-        "sii3512: port %d: attempting recovery (status=0x%02x)",
-        port, ATA_RD8(sc, ATA_STATUS));
-    sii_snapshot(sc);
 
     sii_stop_dma(sc);
     BM_WR8(sc, BM_STATUS, BM_STATUS_ERROR | BM_STATUS_INTR);
@@ -1024,6 +1035,21 @@ sii_recover(sii3512_t *sc)
 
     ATA_CTL_WR8(sc, ATA_DEV_CTRL, 0x02);    /* nIEN=1: polling mode */
     sii_setup_device(sc);
+    return (B_TRUE);
+}
+
+static boolean_t
+sii_recover(sii3512_t *sc)
+{
+    int port = sc->current_port;
+
+    cmn_err(CE_WARN,
+        "sii3512: port %d: attempting recovery (status=0x%02x)",
+        port, ATA_RD8(sc, ATA_STATUS));
+    sii_snapshot(sc);
+
+    if (!sii_reset_port(sc))
+        return (B_FALSE);
 
     cmn_err(CE_NOTE, "sii3512: port %d: recovery successful", port);
     return (B_TRUE);
@@ -1093,7 +1119,7 @@ sii_intr(caddr_t arg)
 static void
 sii_intr_arm(sii3512_t *sc)
 {
-    if (!sc->intr_added || !sii_use_intr)
+    if (!sc->intr_added || !sii_use_intr || ddi_in_panic())
         return;
     mutex_enter(&sc->intr_mutex);
     sc->dma_done = B_FALSE;
@@ -1110,7 +1136,7 @@ sii_dma_wait(sii3512_t *sc)
     boolean_t missed = B_FALSE;
     int       i;
 
-    if (sc->intr_added) {
+    if (sc->intr_added && !ddi_in_panic()) {
         mutex_enter(&sc->intr_mutex);
         if (sc->dma_armed || sc->dma_done) {
             clock_t end = ddi_get_lbolt() +
@@ -1145,7 +1171,7 @@ sii_dma_wait(sii3512_t *sc)
     for (i = 0; i < SII_DMA_TIMEOUT; i++) {
         if (sii_dma_finished(sc))
             return (B_TRUE);
-        delay(drv_usectohz(1000));
+        sii_msleep(1);
     }
     return (B_FALSE);
 }
@@ -1464,10 +1490,7 @@ sii_read_sectors(sii3512_t *sc, caddr_t buf, uint32_t lba, int count)
 
 /*
  * Write `count` sectors starting at LBA `lba` from caller buffer `buf`
- * using PIO.
- *
- * Uses bus-master DMA unless sii_use_dma_write is 0; the rest of this
- * comment describes the PIO fallback.
+ * using polled PIO.
  *
  * Throughput: when the drive supports it (multi_count > 1, set up via
  * SET MULTIPLE MODE at probe) we use WRITE MULTIPLE (0xC5), transferring
@@ -1480,12 +1503,9 @@ sii_read_sectors(sii3512_t *sc, caddr_t buf, uint32_t lba, int count)
  * Returns the number of sectors actually written, or 0 on error.
  */
 static int
-sii_write_sectors(sii3512_t *sc, caddr_t buf, uint32_t lba, int count)
+sii_write_sectors_pio(sii3512_t *sc, caddr_t buf, uint32_t lba, int count)
 {
     int total = 0;
-
-    if (sii_use_dma_write)
-        return (sii_rw_sectors_dma(sc, buf, lba, count, B_TRUE));
 
     while (count > 0) {
         int       xfer = MIN(count, 256);   /* sectors this command  */
@@ -1588,6 +1608,15 @@ retry:
         total += xfer;
     }
     return (total);
+}
+
+/* Bus-master DMA unless sii_use_dma_write is 0. */
+static int
+sii_write_sectors(sii3512_t *sc, caddr_t buf, uint32_t lba, int count)
+{
+    if (sii_use_dma_write)
+        return (sii_rw_sectors_dma(sc, buf, lba, count, B_TRUE));
+    return (sii_write_sectors_pio(sc, buf, lba, count));
 }
 
 /* ================================================================== */
@@ -2784,6 +2813,60 @@ sii3512_close(dev_t dev, int flag, int otyp, cred_t *credp)
     return (0);
 }
 
+/*
+ * The first I/O to a port in a panic.  The panic may have interrupted a
+ * transfer on either port, and its owner will never finish it (mutexes no
+ * longer exclude anyone), so stop both engines, close their interrupt
+ * gates and reset the port about to be used.  Nothing here may sleep.
+ */
+static boolean_t
+sii_panic_prepare(sii3512_t *sc, int port)
+{
+    int p;
+
+    if (!sc->panic_ready[port]) {
+        for (p = 0; p < SII_NUM_PORTS; p++) {
+            sc->current_port = p;
+            sii_stop_dma(sc);
+            BM_WR8(sc, BM_STATUS, BM_STATUS_ERROR | BM_STATUS_INTR);
+            sii_intr_gate(sc, B_FALSE);
+        }
+        sc->current_port = port;
+        if (!sii_reset_port(sc))
+            return (B_FALSE);
+        sc->panic_ready[port] = B_TRUE;
+    }
+    sc->current_port = port;
+    return (B_TRUE);
+}
+
+/*
+ * Where a slice is on the disk.  Without a VTOC every slice maps to the
+ * whole disk -- only slice 2 is meaningful in that state.
+ */
+static void
+sii_slice_range(sii3512_t *sc, int port, int slice, uint32_t *startp,
+    uint32_t *limitp)
+{
+    uint32_t start, limit;
+
+    if (sc->vtoc_valid[port]) {
+        start = sc->slice_start[port][slice];
+        limit = sc->slice_size[port][slice];
+    } else {
+        start = 0;
+        limit = sc->total_sects[port];
+    }
+    /* A label must not take us past the physical end of the disk. */
+    if (start >= sc->total_sects[port])
+        limit = 0;
+    else if (limit > sc->total_sects[port] - start)
+        limit = sc->total_sects[port] - start;
+
+    *startp = start;
+    *limitp = limit;
+}
+
 /* ================================================================== */
 /* strategy -- block I/O entry point                                    */
 /* ================================================================== */
@@ -2826,22 +2909,7 @@ sii3512_strategy(struct buf *bp)
         return (0);
     }
 
-    /*
-     * Find the slice on the disk.  Without a VTOC every slice maps to the
-     * whole disk -- only slice 2 is meaningful in that state.
-     */
-    if (sc->vtoc_valid[port]) {
-        start = sc->slice_start[port][slice];
-        limit = sc->slice_size[port][slice];
-    } else {
-        start = 0;
-        limit = sc->total_sects[port];
-    }
-    /* A label must not take us past the physical end of the disk. */
-    if (start >= sc->total_sects[port])
-        limit = 0;
-    else if (limit > sc->total_sects[port] - start)
-        limit = sc->total_sects[port] - start;
+    sii_slice_range(sc, port, slice, &start, &limit);
 
     /*
      * A read starting exactly at the end of the slice is EOF.  Anything
@@ -2868,10 +2936,18 @@ sii3512_strategy(struct buf *bp)
      * accessed directly in kernel context -- bcopy() would trap.
      * bp_mapin(9F) creates a temporary kernel mapping and updates
      * b_un.b_addr to a valid kernel VA.  bp_mapout undoes it.
+     *
+     * The buffer may arrive already mapped (UFS logging does this, then
+     * copies the log's deltas into it after the read).  That mapping
+     * belongs to the caller: bp_mapin() would do nothing, and our
+     * bp_mapout() would pull it out from under them and panic.
      */
-    if (bp->b_flags & (B_PHYS | B_PAGEIO)) {
+    if ((bp->b_flags & (B_PHYS | B_PAGEIO)) &&
+        !(bp->b_flags & B_REMAPPED)) {
         bp_mapin(bp);
         mapped = B_TRUE;
+    } else if (bp->b_flags & B_REMAPPED) {
+        sii_premapped++;
     }
 
     /*
@@ -2888,6 +2964,8 @@ sii3512_strategy(struct buf *bp)
 
     mutex_enter(&sc->mutex);
     sc->current_port = port;
+    if (ddi_in_panic())
+        (void) sii_panic_prepare(sc, port);     /* for the sync */
 
     if (bp->b_flags & B_READ) {
         actual = sii_read_sectors(sc, bounce != NULL ? bounce : addr,
@@ -2914,6 +2992,58 @@ sii3512_strategy(struct buf *bp)
 
     biodone(bp);
     return (0);
+}
+
+/* ================================================================== */
+/* dump -- crash dump entry point                                       */
+/* ================================================================== */
+
+/*
+ * dump(9E): write `nblk` blocks at `blkno` of the dump slice.  Called with
+ * the system panicking, where it must poll and take no locks, and also
+ * for a live dump (savecore -L), where it shares the controller.
+ *
+ * A request that is not wholly inside a labelled slice is refused: this
+ * runs when the kernel is already broken.
+ */
+static int
+sii3512_dump(dev_t dev, caddr_t addr, daddr_t blkno, int nblk)
+{
+    sii3512_t *sc;
+    minor_t    mino  = getminor(dev);
+    int        port  = SII_MINOR_PORT(mino);
+    int        slice = SII_MINOR_SLICE(mino);
+    boolean_t  panicking = ddi_in_panic() ? B_TRUE : B_FALSE;
+    uint32_t   start, limit;
+    int        actual;
+
+    sc = ddi_get_soft_state(sii3512_state, SII_MINOR_INST(mino));
+    if (sc == NULL || port >= SII_NUM_PORTS || !sc->dev_present[port] ||
+        !sc->vtoc_valid[port])
+        return (ENXIO);
+
+    sii_slice_range(sc, port, slice, &start, &limit);
+    if (blkno < 0 || nblk < 0 || blkno > (daddr_t)limit ||
+        (daddr_t)nblk > (daddr_t)limit - blkno ||
+        ((uintptr_t)addr & 1) != 0)
+        return (EINVAL);
+    if (nblk == 0)
+        return (0);
+
+    if (panicking) {
+        if (!sii_panic_prepare(sc, port))
+            return (EIO);
+    } else {
+        mutex_enter(&sc->mutex);
+        sc->current_port = port;
+    }
+
+    actual = sii_write_sectors_pio(sc, addr, start + (uint32_t)blkno, nblk);
+
+    if (!panicking)
+        mutex_exit(&sc->mutex);
+
+    return (actual == nblk ? 0 : EIO);
 }
 
 /* ================================================================== */

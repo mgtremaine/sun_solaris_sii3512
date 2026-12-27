@@ -324,6 +324,9 @@ typedef struct sii3512_softstate {
     } trace[SII_TRACE];
     uint_t              trace_next;
 
+    /* The port has been reset since the system panicked.               */
+    boolean_t           panic_ready[SII_NUM_PORTS];
+
     /* DMA completion interrupt                                        */
     ddi_iblock_cookie_t iblock;
     kmutex_t            intr_mutex;     /* dma_armed, dma_done, gate   */
