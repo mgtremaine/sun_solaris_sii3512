@@ -243,7 +243,7 @@ static struct dev_ops sii3512_dev_ops = {
 
 static struct modldrv sii3512_modldrv = {
     &mod_driverops,
-    "Silicon Image SiI3512 SATA v3.2",
+    "Silicon Image SiI3512 SATA v3.3",
     &sii3512_dev_ops
 };
 
@@ -338,9 +338,10 @@ sii3512_getinfo(dev_info_t *dip, ddi_info_cmd_t infocmd,
 /* ================================================================== */
 
 /*
- * format(1M) and newfs(1M) query the "nblocks" and "size" properties
- * to discover slice capacity.  We return these dynamically based on
- * the VTOC slice table.
+ * format(1M), newfs(1M) and specfs ask for a slice's capacity, which we
+ * return dynamically from the VTOC slice table.  "nblocks" is a 32-bit
+ * property; "Nblocks" is its 64-bit twin, which specfs reads to find the
+ * end of a block device (crash dumps are placed from there).
  *
  * Follows the HPT driver pattern: intercept nblocks/size requests,
  * handle PROP_EXISTS/PROP_LEN/PROP_LEN_AND_VAL_BUF/PROP_LEN_AND_VAL_ALLOC;
@@ -355,6 +356,8 @@ sii3512_prop_op(dev_t dev, dev_info_t *dip, ddi_prop_op_t prop_op,
     minor_t    mino;
     int        port, slice;
     int        nblocks;
+    uint64_t   nblocks64;
+    void      *value;
     caddr_t    buffer;
     int        return_size;
 
@@ -392,10 +395,17 @@ sii3512_prop_op(dev_t dev, dev_info_t *dip, ddi_prop_op_t prop_op,
     else
         nblocks = 0;
 
+    nblocks64 = (uint32_t)nblocks;
+    if (name[0] == 'N') {
+        value = &nblocks64;
+        return_size = sizeof (nblocks64);
+    } else {
+        value = &nblocks;
+        return_size = sizeof (nblocks);
+    }
+
     if (prop_op == PROP_EXISTS)
         return (DDI_PROP_SUCCESS);
-
-    return_size = sizeof (int);
 
     if (prop_op == PROP_LEN) {
         *lengthp = return_size;
@@ -417,7 +427,7 @@ sii3512_prop_op(dev_t dev, dev_info_t *dip, ddi_prop_op_t prop_op,
     }
 
     *lengthp = return_size;
-    bcopy(&nblocks, buffer, sizeof (int));
+    bcopy(value, buffer, return_size);
 
     return (DDI_PROP_SUCCESS);
 }
